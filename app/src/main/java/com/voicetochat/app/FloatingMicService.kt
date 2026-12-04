@@ -15,6 +15,8 @@ import android.os.Looper
 import android.speech.RecognitionListener
 import android.speech.RecognizerIntent
 import android.speech.SpeechRecognizer
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -24,8 +26,9 @@ import android.widget.ImageButton
 import android.widget.TextView
 import android.widget.Toast
 import androidx.core.app.NotificationCompat
+import java.util.Locale
 
-class FloatingMicService : Service() {
+class FloatingMicService : Service(), TextToSpeech.OnInitListener {
 
     companion object {
         const val CHANNEL_ID = "voicetochat_overlay"
@@ -40,6 +43,10 @@ class FloatingMicService : Service() {
     private lateinit var btnMic: ImageButton
     private lateinit var tvTranscript: TextView
     private var speechRecognizer: SpeechRecognizer? = null
+    private var tts: TextToSpeech? = null
+    private var ttsReady = false
+    private var isSpeakingReply = false
+    private var wantListening = false
     private var isListening = false
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -58,7 +65,74 @@ class FloatingMicService : Service() {
             startForeground(NOTIFICATION_ID, notification)
         }
 
+        tts = TextToSpeech(this, this)
         setupOverlay()
+
+        ChatAutoSendAccessibilityService.replyListener = { replyText ->
+            mainHandler.post {
+                speakReply(replyText)
+            }
+        }
+    }
+
+    override fun onInit(status: Int) {
+        if (status == TextToSpeech.SUCCESS) {
+            ttsReady = true
+            tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {
+                    mainHandler.post {
+                        isSpeakingReply = true
+                        pauseRecognizerForTts()
+                        tvTranscript.text = "Speaking reply..."
+                        tvTranscript.visibility = View.VISIBLE
+                    }
+                }
+
+                override fun onDone(utteranceId: String?) {
+                    mainHandler.post {
+                        isSpeakingReply = false
+                        tvTranscript.visibility = View.GONE
+                        if (wantListening && Prefs.isContinuous(this@FloatingMicService)) {
+                            startListening()
+                        }
+                    }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    mainHandler.post {
+                        isSpeakingReply = false
+                        tvTranscript.visibility = View.GONE
+                        if (wantListening && Prefs.isContinuous(this@FloatingMicService)) {
+                            startListening()
+                        }
+                    }
+                }
+            })
+        }
+    }
+
+    private fun speakReply(text: String) {
+        if (!ttsReady || !Prefs.isReadReplies(this)) return
+        val langTag = Prefs.getLanguage(this)
+        val locale = Locale.forLanguageTag(langTag)
+        tts?.language = locale
+
+        pauseRecognizerForTts()
+        isSpeakingReply = true
+        tvTranscript.text = "Speaking reply..."
+        tvTranscript.visibility = View.VISIBLE
+
+        val utteranceId = "reply_${System.currentTimeMillis()}"
+        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+    }
+
+    private fun stopSpeaking() {
+        if (isSpeakingReply) {
+            isSpeakingReply = false
+            tts?.stop()
+            tvTranscript.visibility = View.GONE
+        }
     }
 
     private fun createNotificationChannel() {
@@ -76,7 +150,7 @@ class FloatingMicService : Service() {
     private fun buildNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("VoiceToChat Active")
-            .setContentText("Tap the floating mic bubble in any chat app to speak.")
+            .setContentText("Tap the floating mic bubble in ChatGPT or any chat app to speak.")
             .setSmallIcon(R.drawable.ic_mic_launcher)
             .setOngoing(true)
             .build()
@@ -148,11 +222,26 @@ class FloatingMicService : Service() {
     }
 
     private fun toggleListening() {
-        if (isListening) {
+        if (isSpeakingReply) {
+            stopSpeaking()
+            wantListening = true
+            startListening()
+            return
+        }
+        if (wantListening || isListening) {
             stopListening()
         } else {
+            wantListening = true
             startListening()
         }
+    }
+
+    private fun pauseRecognizerForTts() {
+        isListening = false
+        speechRecognizer?.stopListening()
+        speechRecognizer?.destroy()
+        speechRecognizer = null
+        btnMic.setBackgroundResource(R.drawable.bg_floating_mic_idle)
     }
 
     private fun startListening() {
@@ -160,6 +249,7 @@ class FloatingMicService : Service() {
             Toast.makeText(this, "Speech recognition not available on this device", Toast.LENGTH_SHORT).show()
             return
         }
+        if (isSpeakingReply) return
 
         mainHandler.post {
             speechRecognizer?.destroy()
@@ -178,18 +268,20 @@ class FloatingMicService : Service() {
                 override fun onEndOfSpeech() {}
 
                 override fun onError(error: Int) {
-                    if (isListening && Prefs.isContinuous(this@FloatingMicService) &&
+                    isListening = false
+                    if (wantListening && !isSpeakingReply && Prefs.isContinuous(this@FloatingMicService) &&
                         (error == SpeechRecognizer.ERROR_NO_MATCH || error == SpeechRecognizer.ERROR_SPEECH_TIMEOUT)
                     ) {
                         restartListeningSoon()
-                    } else {
-                        isListening = false
+                    } else if (!isSpeakingReply) {
+                        wantListening = false
                         btnMic.setBackgroundResource(R.drawable.bg_floating_mic_idle)
                         tvTranscript.visibility = View.GONE
                     }
                 }
 
                 override fun onResults(results: Bundle?) {
+                    isListening = false
                     val matches = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION)
                     val spokenText = matches?.firstOrNull()?.trim().orEmpty()
 
@@ -217,10 +309,13 @@ class FloatingMicService : Service() {
                         }
                     }
 
-                    if (isListening && Prefs.isContinuous(this@FloatingMicService)) {
+                    if (wantListening && Prefs.isContinuous(this@FloatingMicService) && !Prefs.isReadReplies(this@FloatingMicService)) {
                         restartListeningSoon()
-                    } else {
+                    } else if (!Prefs.isReadReplies(this@FloatingMicService)) {
                         stopListening()
+                    } else {
+                        btnMic.setBackgroundResource(R.drawable.bg_floating_mic_idle)
+                        tvTranscript.text = "Waiting for reply..."
                     }
                 }
 
@@ -250,14 +345,16 @@ class FloatingMicService : Service() {
 
     private fun restartListeningSoon() {
         mainHandler.postDelayed({
-            if (isListening) {
+            if (wantListening && !isSpeakingReply) {
                 startListening()
             }
         }, 450)
     }
 
     private fun stopListening() {
+        wantListening = false
         isListening = false
+        ChatAutoSendAccessibilityService.instance?.stopReplyMonitoring()
         mainHandler.post {
             speechRecognizer?.stopListening()
             speechRecognizer?.destroy()
@@ -270,7 +367,10 @@ class FloatingMicService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         isRunning = false
+        ChatAutoSendAccessibilityService.replyListener = null
         stopListening()
+        stopSpeaking()
+        tts?.shutdown()
         if (::overlayView.isInitialized) {
             windowManager.removeView(overlayView)
         }
