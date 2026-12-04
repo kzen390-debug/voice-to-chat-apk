@@ -33,6 +33,14 @@ class MainActivity : AppCompatActivity() {
         "ja-JP" to "Japanese"
     )
 
+    private val turnOptions = listOf(
+        2 to "2 turns",
+        4 to "4 turns",
+        6 to "6 turns",
+        10 to "10 turns",
+        999 to "Unlimited (tap mic to stop)"
+    )
+
     private val requestMicPermission = registerForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { refreshStatus() }
@@ -92,6 +100,34 @@ class MainActivity : AppCompatActivity() {
         switchContinuous.isChecked = Prefs.isContinuous(this)
         switchContinuous.setOnCheckedChangeListener { _, isChecked ->
             Prefs.setContinuous(this, isChecked)
+        }
+
+        val switchBridgeMode = findViewById<SwitchMaterial>(R.id.switchBridgeMode)
+        switchBridgeMode.isChecked = Prefs.isBridgeMode(this)
+        switchBridgeMode.setOnCheckedChangeListener { _, isChecked ->
+            Prefs.setBridgeMode(this, isChecked)
+        }
+
+        val switchBridgeSpeak = findViewById<SwitchMaterial>(R.id.switchBridgeSpeak)
+        switchBridgeSpeak.isChecked = Prefs.isBridgeSpeak(this)
+        switchBridgeSpeak.setOnCheckedChangeListener { _, isChecked ->
+            Prefs.setBridgeSpeak(this, isChecked)
+        }
+
+        val spinnerTurns = findViewById<Spinner>(R.id.spinnerBridgeTurns)
+        spinnerTurns.adapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_dropdown_item,
+            turnOptions.map { it.second }
+        )
+        val savedTurns = Prefs.getBridgeMaxTurns(this)
+        val initialTurnIdx = turnOptions.indexOfFirst { it.first == savedTurns }.coerceAtLeast(2)
+        spinnerTurns.setSelection(initialTurnIdx)
+        spinnerTurns.onItemSelectedListener = object : AdapterView.OnItemSelectedListener {
+            override fun onItemSelected(parent: AdapterView<*>?, view: View?, pos: Int, id: Long) {
+                Prefs.setBridgeMaxTurns(this@MainActivity, turnOptions[pos].first)
+            }
+            override fun onNothingSelected(parent: AdapterView<*>?) {}
         }
 
         btnToggleOverlay.setOnClickListener {

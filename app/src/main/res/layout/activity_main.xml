@@ -22,7 +22,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="Float a mic over ChatGPT, Messenger, or WhatsApp to speak, auto-send, and hear replies aloud."
+            android:text="Float a mic over Gemini, ChatGPT, Messenger, or WhatsApp — or bridge Gemini &amp; ChatGPT together."
             android:textColor="#475569"
             android:textSize="14sp" />
 
@@ -117,7 +117,7 @@
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:checked="true"
-                android:text="Live monitor &amp; read ChatGPT / chat replies aloud" />
+                android:text="Live monitor &amp; read replies aloud" />
 
             <com.google.android.material.switchmaterial.SwitchMaterial
                 android:id="@+id/switchContinuous"
@@ -126,6 +126,61 @@
                 android:layout_marginTop="6dp"
                 android:checked="true"
                 android:text="Keep listening after reply (hands-free loop)" />
+        </LinearLayout>
+
+        <LinearLayout
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:layout_marginTop="16dp"
+            android:background="#FFFFFF"
+            android:orientation="vertical"
+            android:padding="16dp">
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:text="3. Gemini ↔ ChatGPT Bridge (Middleman)"
+                android:textColor="#0F172A"
+                android:textSize="16sp"
+                android:textStyle="bold" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp"
+                android:text="Automatically relays Gemini's reply into ChatGPT and ChatGPT's reply back into Gemini."
+                android:textColor="#475569"
+                android:textSize="12sp" />
+
+            <com.google.android.material.switchmaterial.SwitchMaterial
+                android:id="@+id/switchBridgeMode"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:checked="false"
+                android:text="Enable Gemini ↔ ChatGPT Auto-Relay" />
+
+            <com.google.android.material.switchmaterial.SwitchMaterial
+                android:id="@+id/switchBridgeSpeak"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:checked="true"
+                android:text="Speak replies aloud before switching apps" />
+
+            <TextView
+                android:layout_width="wrap_content"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="10dp"
+                android:text="Max Auto-Relay Turns"
+                android:textColor="#334155"
+                android:textSize="13sp" />
+
+            <Spinner
+                android:id="@+id/spinnerBridgeTurns"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="4dp" />
         </LinearLayout>
 
         <Button
