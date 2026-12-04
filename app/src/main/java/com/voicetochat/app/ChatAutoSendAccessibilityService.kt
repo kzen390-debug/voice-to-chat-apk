@@ -46,18 +46,30 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
     private var spokenLength = 0
     private var hasStartedSpeaking = false
     private var monitorStartedAt = 0L
+    private var lastInputTopY = Int.MAX_VALUE
 
     private var pendingRelayText: String? = null
     private var pendingRelayTargetPkg: String? = null
     private var relayAttempts = 0
 
-    private val ignoredLabels = setOf(
+    private val ignoredExact = setOf(
         "chatgpt", "gemini", "new chat", "temporary chat", "message chatgpt",
         "ask gemini", "ask anything", "send", "stop", "stop generating", "copy",
         "regenerate", "good response", "bad response", "read aloud",
         "voice", "attach", "search", "reason", "today", "yesterday",
+        "thinking", "thinking...", "searching", "searching...", "loading",
+        "loading...", "memory updated", "get plus", "upgrade", "upgrade to plus",
         "gemini can make mistakes, so double-check it",
         "chatgpt can make mistakes. check important info."
+    )
+
+    private val ignoredPrefixes = listOf(
+        "thought for ",
+        "thinking for ",
+        "searching the web",
+        "analyzing ",
+        "chatgpt ",
+        "gemini "
     )
 
     private val replyStableRunnable = Runnable {
@@ -146,17 +158,43 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
             return
         }
 
-        val visibleTexts = mutableListOf<String>()
-        collectReadableTexts(root, visibleTexts)
+        val screenHeight = resources.displayMetrics.heightPixels
+        val topCutoffY = (screenHeight * 0.11f).toInt()
+        val activeInput = findEditableNode(root)
+        val inputRect = Rect()
+        if (activeInput != null) {
+            activeInput.getBoundsInScreen(inputRect)
+            if (inputRect.top > topCutoffY) {
+                lastInputTopY = inputRect.top
+            }
+        }
+        val bottomCutoffY = if (lastInputTopY < screenHeight) lastInputTopY - 8 else (screenHeight * 0.85f).toInt()
 
-        val newTexts = visibleTexts.filter { txt ->
+        val visibleItems = mutableListOf<Pair<String, Rect>>()
+        collectChatAreaTexts(root, topCutoffY, bottomCutoffY, visibleItems)
+
+        var promptBottomY = topCutoffY
+        for ((txt, r) in visibleItems) {
+            if (txt.equals(lastSentPrompt, ignoreCase = true) ||
+                (lastSentPrompt.length >= 10 && txt.contains(lastSentPrompt, ignoreCase = true))
+            ) {
+                if (r.bottom > promptBottomY) {
+                    promptBottomY = r.bottom
+                }
+            }
+        }
+
+        val newTexts = visibleItems.filter { (txt, r) ->
             val norm = txt.trim()
-            norm.length >= 6 &&
+            val lower = norm.lowercase()
+            r.top >= promptBottomY - 10 &&
+                norm.length >= 4 &&
                 !baselineTexts.contains(norm) &&
                 norm != lastSentPrompt &&
                 !norm.equals(lastSentPrompt, ignoreCase = true) &&
-                !ignoredLabels.contains(norm.lowercase())
-        }
+                !ignoredExact.contains(lower) &&
+                ignoredPrefixes.none { lower.startsWith(it) }
+        }.map { it.first }
 
         val candidate = newTexts.joinToString("\n").trim()
         if (candidate.isNotEmpty() && candidate != latestCandidate) {
@@ -178,7 +216,7 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
             }
 
             mainHandler.removeCallbacks(replyStableRunnable)
-            mainHandler.postDelayed(replyStableRunnable, 600L)
+            mainHandler.postDelayed(replyStableRunnable, 650L)
         }
     }
 
@@ -265,11 +303,20 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
         val pkg = root.packageName?.toString().orEmpty()
         activeSourcePkg = pkg
 
+        val preInputRect = Rect()
+        inputNode.getBoundsInScreen(preInputRect)
+        if (preInputRect.top > 0) {
+            lastInputTopY = preInputRect.top
+        }
+
         if (Prefs.isReadReplies(this) || Prefs.isBridgeMode(this)) {
-            val snapshot = mutableListOf<String>()
-            collectReadableTexts(root, snapshot)
+            val screenHeight = resources.displayMetrics.heightPixels
+            val topCutoffY = (screenHeight * 0.11f).toInt()
+            val bottomCutoffY = if (lastInputTopY < screenHeight) lastInputTopY - 8 else (screenHeight * 0.85f).toInt()
+            val snapshot = mutableListOf<Pair<String, Rect>>()
+            collectChatAreaTexts(root, topCutoffY, bottomCutoffY, snapshot)
             baselineTexts.clear()
-            baselineTexts.addAll(snapshot.map { it.trim() })
+            baselineTexts.addAll(snapshot.map { it.first.trim() })
             baselineTexts.add(text.trim())
             lastSentPrompt = text.trim()
             latestCandidate = ""
@@ -389,7 +436,12 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
         dispatchGesture(gesture, null, null)
     }
 
-    private fun collectReadableTexts(node: AccessibilityNodeInfo?, out: MutableList<String>) {
+    private fun collectChatAreaTexts(
+        node: AccessibilityNodeInfo?,
+        topCutoffY: Int,
+        bottomCutoffY: Int,
+        out: MutableList<Pair<String, Rect>>
+    ) {
         if (node == null || !node.isVisibleToUser) return
         if (!node.isEditable) {
             val cls = node.className?.toString().orEmpty()
@@ -397,13 +449,19 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
                 !cls.contains("EditText", ignoreCase = true)
             ) {
                 val txt = node.text?.toString()?.trim()
-                if (!txt.isNullOrEmpty() && !out.contains(txt)) {
-                    out.add(txt)
+                if (!txt.isNullOrEmpty()) {
+                    val r = Rect()
+                    node.getBoundsInScreen(r)
+                    if (r.top >= topCutoffY && r.bottom <= bottomCutoffY) {
+                        if (out.none { it.first == txt }) {
+                            out.add(txt to r)
+                        }
+                    }
                 }
             }
         }
         for (i in 0 until node.childCount) {
-            collectReadableTexts(node.getChild(i), out)
+            collectChatAreaTexts(node.getChild(i), topCutoffY, bottomCutoffY, out)
         }
     }
 
