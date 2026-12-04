@@ -46,6 +46,8 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
     private var tts: TextToSpeech? = null
     private var ttsReady = false
     private var isSpeakingReply = false
+    private var pendingUtterances = 0
+    private var replyStreamFinished = false
     private var wantListening = false
     private var isListening = false
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -68,9 +70,16 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
         tts = TextToSpeech(this, this)
         setupOverlay()
 
-        ChatAutoSendAccessibilityService.replyListener = { replyText ->
+        ChatAutoSendAccessibilityService.replyChunkListener = { chunk, isFirst ->
             mainHandler.post {
-                speakReply(replyText)
+                speakChunk(chunk, isFirst)
+            }
+        }
+
+        ChatAutoSendAccessibilityService.replyCompleteListener = {
+            mainHandler.post {
+                replyStreamFinished = true
+                checkIfReplyFinished()
             }
         }
     }
@@ -78,6 +87,7 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
     override fun onInit(status: Int) {
         if (status == TextToSpeech.SUCCESS) {
             ttsReady = true
+            tts?.setSpeechRate(1.15f)
             tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
                 override fun onStart(utteranceId: String?) {
                     mainHandler.post {
@@ -90,49 +100,58 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
 
                 override fun onDone(utteranceId: String?) {
                     mainHandler.post {
-                        isSpeakingReply = false
-                        tvTranscript.visibility = View.GONE
-                        if (wantListening && Prefs.isContinuous(this@FloatingMicService)) {
-                            startListening()
-                        }
+                        pendingUtterances = (pendingUtterances - 1).coerceAtLeast(0)
+                        checkIfReplyFinished()
                     }
                 }
 
                 @Deprecated("Deprecated in Java")
                 override fun onError(utteranceId: String?) {
                     mainHandler.post {
-                        isSpeakingReply = false
-                        tvTranscript.visibility = View.GONE
-                        if (wantListening && Prefs.isContinuous(this@FloatingMicService)) {
-                            startListening()
-                        }
+                        pendingUtterances = (pendingUtterances - 1).coerceAtLeast(0)
+                        checkIfReplyFinished()
                     }
                 }
             })
         }
     }
 
-    private fun speakReply(text: String) {
-        if (!ttsReady || !Prefs.isReadReplies(this)) return
-        val langTag = Prefs.getLanguage(this)
-        val locale = Locale.forLanguageTag(langTag)
-        tts?.language = locale
+    private fun checkIfReplyFinished() {
+        if (replyStreamFinished && pendingUtterances <= 0) {
+            isSpeakingReply = false
+            tvTranscript.visibility = View.GONE
+            if (wantListening && Prefs.isContinuous(this)) {
+                startListening()
+            }
+        }
+    }
 
-        pauseRecognizerForTts()
+    private fun speakChunk(text: String, isFirst: Boolean) {
+        if (!ttsReady || !Prefs.isReadReplies(this)) return
+        if (isFirst) {
+            val langTag = Prefs.getLanguage(this)
+            tts?.language = Locale.forLanguageTag(langTag)
+            pauseRecognizerForTts()
+            replyStreamFinished = false
+            pendingUtterances = 0
+        }
+
         isSpeakingReply = true
+        pendingUtterances++
         tvTranscript.text = "Speaking reply..."
         tvTranscript.visibility = View.VISIBLE
 
-        val utteranceId = "reply_${System.currentTimeMillis()}"
-        tts?.speak(text, TextToSpeech.QUEUE_FLUSH, null, utteranceId)
+        val queueMode = if (isFirst) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+        val utteranceId = "reply_${System.currentTimeMillis()}_$pendingUtterances"
+        tts?.speak(text, queueMode, null, utteranceId)
     }
 
     private fun stopSpeaking() {
-        if (isSpeakingReply) {
-            isSpeakingReply = false
-            tts?.stop()
-            tvTranscript.visibility = View.GONE
-        }
+        isSpeakingReply = false
+        pendingUtterances = 0
+        replyStreamFinished = true
+        tts?.stop()
+        tvTranscript.visibility = View.GONE
     }
 
     private fun createNotificationChannel() {
@@ -224,6 +243,7 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
     private fun toggleListening() {
         if (isSpeakingReply) {
             stopSpeaking()
+            ChatAutoSendAccessibilityService.instance?.stopReplyMonitoring()
             wantListening = true
             startListening()
             return
@@ -265,7 +285,9 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
                 override fun onBeginningOfSpeech() {}
                 override fun onRmsChanged(rmsdB: Float) {}
                 override fun onBufferReceived(buffer: ByteArray?) {}
-                override fun onEndOfSpeech() {}
+                override fun onEndOfSpeech() {
+                    tvTranscript.text = "Sending..."
+                }
 
                 override fun onError(error: Int) {
                     isListening = false
@@ -314,6 +336,7 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
                     } else if (!Prefs.isReadReplies(this@FloatingMicService)) {
                         stopListening()
                     } else {
+                        replyStreamFinished = false
                         btnMic.setBackgroundResource(R.drawable.bg_floating_mic_idle)
                         tvTranscript.text = "Waiting for reply..."
                     }
@@ -338,6 +361,8 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
                 putExtra(RecognizerIntent.EXTRA_LANGUAGE, Prefs.getLanguage(this@FloatingMicService))
                 putExtra(RecognizerIntent.EXTRA_PARTIAL_RESULTS, true)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_COMPLETE_SILENCE_LENGTH_MILLIS, 700L)
+                putExtra(RecognizerIntent.EXTRA_SPEECH_INPUT_POSSIBLY_COMPLETE_SILENCE_LENGTH_MILLIS, 600L)
             }
             speechRecognizer?.startListening(intent)
         }
@@ -348,7 +373,7 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
             if (wantListening && !isSpeakingReply) {
                 startListening()
             }
-        }, 450)
+        }, 250)
     }
 
     private fun stopListening() {
@@ -367,7 +392,8 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
     override fun onDestroy() {
         super.onDestroy()
         isRunning = false
-        ChatAutoSendAccessibilityService.replyListener = null
+        ChatAutoSendAccessibilityService.replyChunkListener = null
+        ChatAutoSendAccessibilityService.replyCompleteListener = null
         stopListening()
         stopSpeaking()
         tts?.shutdown()

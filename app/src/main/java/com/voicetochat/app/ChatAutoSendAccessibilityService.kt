@@ -19,7 +19,10 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
             private set
 
         @Volatile
-        var replyListener: ((String) -> Unit)? = null
+        var replyChunkListener: ((text: String, isFirst: Boolean) -> Unit)? = null
+
+        @Volatile
+        var replyCompleteListener: (() -> Unit)? = null
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -27,6 +30,8 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
     private var lastSentPrompt = ""
     private var baselineTexts = mutableSetOf<String>()
     private var latestCandidate = ""
+    private var spokenLength = 0
+    private var hasStartedSpeaking = false
     private var monitorStartedAt = 0L
 
     private val ignoredLabels = setOf(
@@ -38,13 +43,21 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
 
     private val replyStableRunnable = Runnable {
         if (!isMonitoringReply) return@Runnable
-        val reply = latestCandidate.trim()
-        if (reply.isNotEmpty() && !baselineTexts.contains(reply)) {
-            baselineTexts.add(reply)
-            isMonitoringReply = false
-            latestCandidate = ""
-            replyListener?.invoke(reply)
+        val full = latestCandidate.trim()
+        isMonitoringReply = false
+        if (full.isNotEmpty() && !baselineTexts.contains(full)) {
+            baselineTexts.add(full)
+            val start = spokenLength.coerceAtMost(full.length)
+            val remainder = full.substring(start).trim()
+            if (remainder.isNotEmpty()) {
+                replyChunkListener?.invoke(remainder, !hasStartedSpeaking)
+                hasStartedSpeaking = true
+            }
         }
+        latestCandidate = ""
+        spokenLength = 0
+        hasStartedSpeaking = false
+        replyCompleteListener?.invoke()
     }
 
     override fun onServiceConnected() {
@@ -55,8 +68,8 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
         if (!isMonitoringReply || !Prefs.isReadReplies(this)) return
         if (System.currentTimeMillis() - monitorStartedAt > 45_000L) {
-            isMonitoringReply = false
-            mainHandler.removeCallbacks(replyStableRunnable)
+            stopReplyMonitoring()
+            replyCompleteListener?.invoke()
             return
         }
 
@@ -78,9 +91,36 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
         val candidate = newTexts.joinToString("\n").trim()
         if (candidate.isNotEmpty() && candidate != latestCandidate) {
             latestCandidate = candidate
+
+            if (candidate.length > spokenLength) {
+                val unspoken = candidate.substring(spokenLength)
+                val boundary = findLastSentenceBoundary(unspoken)
+                if (boundary > 0) {
+                    val chunk = unspoken.substring(0, boundary).trim()
+                    if (chunk.length >= 4) {
+                        spokenLength += boundary
+                        replyChunkListener?.invoke(chunk, !hasStartedSpeaking)
+                        hasStartedSpeaking = true
+                    }
+                }
+            }
+
             mainHandler.removeCallbacks(replyStableRunnable)
-            mainHandler.postDelayed(replyStableRunnable, 1500L)
+            mainHandler.postDelayed(replyStableRunnable, 550L)
         }
+    }
+
+    private fun findLastSentenceBoundary(text: String): Int {
+        var best = -1
+        val delimiters = listOf(". ", "! ", "? ", "\n")
+        for (d in delimiters) {
+            val idx = text.lastIndexOf(d)
+            if (idx != -1) {
+                val end = idx + d.length
+                if (end > best) best = end
+            }
+        }
+        return best
     }
 
     override fun onInterrupt() {
@@ -96,6 +136,8 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
     fun stopReplyMonitoring() {
         isMonitoringReply = false
         latestCandidate = ""
+        spokenLength = 0
+        hasStartedSpeaking = false
         mainHandler.removeCallbacks(replyStableRunnable)
     }
 
@@ -111,6 +153,8 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
             baselineTexts.add(text.trim())
             lastSentPrompt = text.trim()
             latestCandidate = ""
+            spokenLength = 0
+            hasStartedSpeaking = false
             monitorStartedAt = System.currentTimeMillis()
         }
 
@@ -142,7 +186,7 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
                 if (Prefs.isReadReplies(this)) {
                     isMonitoringReply = true
                 }
-            }, 220)
+            }, 60L)
         }
 
         return true
