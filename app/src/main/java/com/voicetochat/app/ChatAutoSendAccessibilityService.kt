@@ -97,6 +97,10 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
                     insertTextAndSend(text, true)
                     return
                 }
+                val collapsedBar = findCollapsedChatBar(root)
+                if (collapsedBar != null) {
+                    clickOrTapNode(collapsedBar)
+                }
             }
 
             relayAttempts++
@@ -241,9 +245,23 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
         return true
     }
 
-    fun insertTextAndSend(text: String, autoSend: Boolean): Boolean {
+    fun insertTextAndSend(text: String, autoSend: Boolean, isRetry: Boolean = false): Boolean {
         val root = rootInActiveWindow ?: return false
-        val inputNode = findEditableNode(root) ?: return false
+        val inputNode = findEditableNode(root)
+        if (inputNode == null) {
+            if (!isRetry) {
+                val collapsedBar = findCollapsedChatBar(root)
+                if (collapsedBar != null) {
+                    clickOrTapNode(collapsedBar)
+                    mainHandler.postDelayed({
+                        insertTextAndSend(text, autoSend, true)
+                    }, 300L)
+                    return true
+                }
+            }
+            return false
+        }
+
         val pkg = root.packageName?.toString().orEmpty()
         activeSourcePkg = pkg
 
@@ -260,34 +278,71 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
             monitorStartedAt = System.currentTimeMillis()
         }
 
+        clickOrTapNode(inputNode)
         inputNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
 
-        val existing = inputNode.text?.toString()?.trim().orEmpty()
-        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-            inputNode.hintText?.toString()?.trim().orEmpty()
-        } else ""
-        val cleanExisting = if (existing == hint) "" else existing
-        val combined = if (cleanExisting.isEmpty()) text else "$cleanExisting $text"
+        mainHandler.postDelayed({
+            val freshRoot = rootInActiveWindow ?: return@postDelayed
+            val activeInput = findEditableNode(freshRoot) ?: inputNode
 
-        val args = Bundle().apply {
-            putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined)
-        }
-        val setSuccess = inputNode.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
+            val existing = activeInput.text?.toString()?.trim().orEmpty()
+            val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                activeInput.hintText?.toString()?.trim().orEmpty()
+            } else ""
+            val cleanExisting = if (existing == hint) "" else existing
+            val combined = if (cleanExisting.isEmpty()) text else "$cleanExisting $text"
 
-        if (!setSuccess) {
-            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("VoiceToChat", combined))
-            inputNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
-        }
+            val args = Bundle().apply {
+                putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined)
+            }
+            val setSuccess = activeInput.performAction(AccessibilityNodeInfo.ACTION_SET_TEXT, args)
 
-        val inputRect = Rect()
-        inputNode.getBoundsInScreen(inputRect)
+            if (!setSuccess) {
+                val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                clipboard.setPrimaryClip(ClipData.newPlainText("VoiceToChat", combined))
+                activeInput.performAction(AccessibilityNodeInfo.ACTION_PASTE)
+            }
 
-        if (autoSend) {
-            attemptSendWithRetries(inputRect, 0)
-        }
+            val inputRect = Rect()
+            activeInput.getBoundsInScreen(inputRect)
+
+            if (autoSend) {
+                attemptSendWithRetries(inputRect, 0)
+            }
+        }, 90L)
 
         return true
+    }
+
+    private fun clickOrTapNode(node: AccessibilityNodeInfo) {
+        val clicked = node.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+        if (!clicked) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            tapCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
+        }
+    }
+
+    private fun findCollapsedChatBar(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+        if (node == null || !node.isVisibleToUser) return null
+        if (node.isClickable && node.isEnabled) {
+            val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
+            val text = node.text?.toString()?.lowercase().orEmpty()
+            val combined = "$desc $text"
+            if (combined.contains("ask gemini") ||
+                combined.contains("message chatgpt") ||
+                combined.contains("ask anything") ||
+                combined.contains("type a message") ||
+                combined.contains("write a message")
+            ) {
+                return node
+            }
+        }
+        for (i in 0 until node.childCount) {
+            val found = findCollapsedChatBar(node.getChild(i))
+            if (found != null) return found
+        }
+        return null
     }
 
     private fun attemptSendWithRetries(inputRect: Rect, attempt: Int) {
@@ -303,12 +358,7 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
                     ?: findRightmostComposerButton(freshRoot, inputRect)
 
                 if (sendBtn != null) {
-                    val clicked = sendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                    if (!clicked) {
-                        val r = Rect()
-                        sendBtn.getBoundsInScreen(r)
-                        tapCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
-                    }
+                    clickOrTapNode(sendBtn)
                     if (Prefs.isReadReplies(this) || Prefs.isBridgeMode(this)) {
                         isMonitoringReply = true
                     }
