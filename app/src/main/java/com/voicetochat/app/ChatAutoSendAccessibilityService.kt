@@ -4,6 +4,7 @@ import android.accessibilityservice.AccessibilityService
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.content.Intent
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -14,6 +15,10 @@ import android.view.accessibility.AccessibilityNodeInfo
 class ChatAutoSendAccessibilityService : AccessibilityService() {
 
     companion object {
+        const val PKG_CHATGPT = "com.openai.chatgpt"
+        const val PKG_GEMINI_BARD = "com.google.android.apps.bard"
+        const val PKG_GOOGLE_APP = "com.google.android.googlequicksearchbox"
+
         @Volatile
         var instance: ChatAutoSendAccessibilityService? = null
             private set
@@ -22,34 +27,47 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
         var replyChunkListener: ((text: String, isFirst: Boolean) -> Unit)? = null
 
         @Volatile
-        var replyCompleteListener: (() -> Unit)? = null
+        var replyCompleteListener: ((fullReply: String, sourcePkg: String) -> Unit)? = null
+
+        @Volatile
+        var statusListener: ((statusText: String) -> Unit)? = null
     }
 
     private val mainHandler = Handler(Looper.getMainLooper())
     private var isMonitoringReply = false
     private var lastSentPrompt = ""
+    private var activeSourcePkg = ""
+    private var detectedGeminiPkg = PKG_GEMINI_BARD
     private var baselineTexts = mutableSetOf<String>()
     private var latestCandidate = ""
     private var spokenLength = 0
     private var hasStartedSpeaking = false
     private var monitorStartedAt = 0L
 
+    private var pendingRelayText: String? = null
+    private var pendingRelayTargetPkg: String? = null
+    private var relayAttempts = 0
+
     private val ignoredLabels = setOf(
-        "chatgpt", "new chat", "temporary chat", "message chatgpt",
-        "ask anything", "send", "stop", "stop generating", "copy",
+        "chatgpt", "gemini", "new chat", "temporary chat", "message chatgpt",
+        "ask gemini", "ask anything", "send", "stop", "stop generating", "copy",
         "regenerate", "good response", "bad response", "read aloud",
-        "voice", "attach", "search", "reason", "today", "yesterday"
+        "voice", "attach", "search", "reason", "today", "yesterday",
+        "gemini can make mistakes, so double-check it",
+        "chatgpt can make mistakes. check important info."
     )
 
     private val replyStableRunnable = Runnable {
         if (!isMonitoringReply) return@Runnable
         val full = latestCandidate.trim()
+        val pkg = activeSourcePkg
         isMonitoringReply = false
         if (full.isNotEmpty() && !baselineTexts.contains(full)) {
             baselineTexts.add(full)
             val start = spokenLength.coerceAtMost(full.length)
             val remainder = full.substring(start).trim()
-            if (remainder.isNotEmpty()) {
+            val shouldSpeak = if (Prefs.isBridgeMode(this)) Prefs.isBridgeSpeak(this) else Prefs.isReadReplies(this)
+            if (shouldSpeak && remainder.isNotEmpty()) {
                 replyChunkListener?.invoke(remainder, !hasStartedSpeaking)
                 hasStartedSpeaking = true
             }
@@ -57,7 +75,44 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
         latestCandidate = ""
         spokenLength = 0
         hasStartedSpeaking = false
-        replyCompleteListener?.invoke()
+        replyCompleteListener?.invoke(full, pkg)
+    }
+
+    private val relayRetryRunnable = object : Runnable {
+        override fun run() {
+            val text = pendingRelayText ?: return
+            val targetPkg = pendingRelayTargetPkg ?: return
+            val root = rootInActiveWindow
+            val currentPkg = root?.packageName?.toString().orEmpty()
+
+            if (root != null && isMatchingTarget(currentPkg, targetPkg)) {
+                val inputNode = findEditableNode(root)
+                if (inputNode != null) {
+                    pendingRelayText = null
+                    pendingRelayTargetPkg = null
+                    relayAttempts = 0
+                    insertTextAndSend(text, true)
+                    return
+                }
+            }
+
+            relayAttempts++
+            if (relayAttempts < 24) {
+                mainHandler.postDelayed(this, 250L)
+            } else {
+                pendingRelayText = null
+                pendingRelayTargetPkg = null
+                relayAttempts = 0
+                statusListener?.invoke("Could not find chat box in target app")
+            }
+        }
+    }
+
+    private fun isMatchingTarget(currentPkg: String, targetPkg: String): Boolean {
+        if (currentPkg == targetPkg) return true
+        if (targetPkg == PKG_GEMINI_BARD && currentPkg == PKG_GOOGLE_APP) return true
+        if (targetPkg == PKG_GOOGLE_APP && currentPkg == PKG_GEMINI_BARD) return true
+        return false
     }
 
     override fun onServiceConnected() {
@@ -66,15 +121,23 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
     }
 
     override fun onAccessibilityEvent(event: AccessibilityEvent?) {
-        if (!isMonitoringReply || !Prefs.isReadReplies(this)) return
-        if (System.currentTimeMillis() - monitorStartedAt > 45_000L) {
-            stopReplyMonitoring()
-            replyCompleteListener?.invoke()
-            return
+        val root = rootInActiveWindow ?: return
+        val pkg = root.packageName?.toString().orEmpty()
+        if (pkg == packageName) return
+
+        if (pkg == PKG_GEMINI_BARD || pkg == PKG_GOOGLE_APP) {
+            detectedGeminiPkg = pkg
         }
 
-        val root = rootInActiveWindow ?: return
-        if (root.packageName?.toString() == packageName) return
+        if (!isMonitoringReply) return
+        val shouldMonitor = Prefs.isReadReplies(this) || Prefs.isBridgeMode(this)
+        if (!shouldMonitor) return
+
+        if (System.currentTimeMillis() - monitorStartedAt > 45_000L) {
+            stopReplyMonitoring()
+            replyCompleteListener?.invoke("", pkg)
+            return
+        }
 
         val visibleTexts = mutableListOf<String>()
         collectReadableTexts(root, visibleTexts)
@@ -91,8 +154,10 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
         val candidate = newTexts.joinToString("\n").trim()
         if (candidate.isNotEmpty() && candidate != latestCandidate) {
             latestCandidate = candidate
+            activeSourcePkg = pkg
 
-            if (candidate.length > spokenLength) {
+            val shouldSpeak = if (Prefs.isBridgeMode(this)) Prefs.isBridgeSpeak(this) else Prefs.isReadReplies(this)
+            if (shouldSpeak && candidate.length > spokenLength) {
                 val unspoken = candidate.substring(spokenLength)
                 val boundary = findLastSentenceBoundary(unspoken)
                 if (boundary > 0) {
@@ -106,7 +171,7 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
             }
 
             mainHandler.removeCallbacks(replyStableRunnable)
-            mainHandler.postDelayed(replyStableRunnable, 550L)
+            mainHandler.postDelayed(replyStableRunnable, 600L)
         }
     }
 
@@ -129,7 +194,7 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
 
     override fun onDestroy() {
         super.onDestroy()
-        mainHandler.removeCallbacks(replyStableRunnable)
+        stopReplyMonitoring()
         instance = null
     }
 
@@ -138,14 +203,48 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
         latestCandidate = ""
         spokenLength = 0
         hasStartedSpeaking = false
+        pendingRelayText = null
+        pendingRelayTargetPkg = null
         mainHandler.removeCallbacks(replyStableRunnable)
+        mainHandler.removeCallbacks(relayRetryRunnable)
+    }
+
+    fun relayToOtherApp(replyText: String, fromPkg: String): Boolean {
+        val targetPkg = if (fromPkg == PKG_CHATGPT) {
+            detectedGeminiPkg
+        } else {
+            PKG_CHATGPT
+        }
+
+        val launchIntent = packageManager.getLaunchIntentForPackage(targetPkg)
+            ?: if (targetPkg == PKG_GEMINI_BARD) {
+                packageManager.getLaunchIntentForPackage(PKG_GOOGLE_APP)
+            } else {
+                null
+            }
+            ?: return false
+
+        launchIntent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
+        pendingRelayText = replyText
+        pendingRelayTargetPkg = targetPkg
+        relayAttempts = 0
+
+        val label = if (targetPkg == PKG_CHATGPT) "ChatGPT" else "Gemini"
+        statusListener?.invoke("Relaying to $label...")
+
+        startActivity(launchIntent)
+        mainHandler.removeCallbacks(relayRetryRunnable)
+        mainHandler.postDelayed(relayRetryRunnable, 450L)
+        return true
     }
 
     fun insertTextAndSend(text: String, autoSend: Boolean): Boolean {
         val root = rootInActiveWindow ?: return false
         val inputNode = findEditableNode(root) ?: return false
+        val pkg = root.packageName?.toString().orEmpty()
+        activeSourcePkg = pkg
 
-        if (Prefs.isReadReplies(this)) {
+        if (Prefs.isReadReplies(this) || Prefs.isBridgeMode(this)) {
             val snapshot = mutableListOf<String>()
             collectReadableTexts(root, snapshot)
             baselineTexts.clear()
@@ -183,7 +282,7 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
                 } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
                     inputNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
                 }
-                if (Prefs.isReadReplies(this)) {
+                if (Prefs.isReadReplies(this) || Prefs.isBridgeMode(this)) {
                     isMonitoringReply = true
                 }
             }, 60L)
@@ -238,7 +337,8 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
             val viewId = node.viewIdResourceName?.lowercase().orEmpty()
 
             val matchesLabel = desc == "send" || desc.contains("send message") ||
-                text == "send" || desc == "submit" || text == "submit"
+                desc.contains("send prompt") || text == "send" ||
+                desc == "submit" || text == "submit"
             val matchesId = viewId.endsWith("send") || viewId.contains("send_btn") ||
                 viewId.contains("send_button") || viewId.contains("btn_send") ||
                 viewId.contains("ib_send")

@@ -50,6 +50,11 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
     private var replyStreamFinished = false
     private var wantListening = false
     private var isListening = false
+
+    private var bridgeTurnCount = 0
+    private var pendingBridgeReply: String? = null
+    private var pendingBridgeFromPkg: String? = null
+
     private val mainHandler = Handler(Looper.getMainLooper())
 
     override fun onCreate() {
@@ -76,10 +81,21 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
             }
         }
 
-        ChatAutoSendAccessibilityService.replyCompleteListener = {
+        ChatAutoSendAccessibilityService.replyCompleteListener = { fullReply, sourcePkg ->
             mainHandler.post {
                 replyStreamFinished = true
+                if (Prefs.isBridgeMode(this) && fullReply.isNotEmpty()) {
+                    pendingBridgeReply = fullReply
+                    pendingBridgeFromPkg = sourcePkg
+                }
                 checkIfReplyFinished()
+            }
+        }
+
+        ChatAutoSendAccessibilityService.statusListener = { status ->
+            mainHandler.post {
+                tvTranscript.text = status
+                tvTranscript.visibility = View.VISIBLE
             }
         }
     }
@@ -117,17 +133,38 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun checkIfReplyFinished() {
-        if (replyStreamFinished && pendingUtterances <= 0) {
-            isSpeakingReply = false
-            tvTranscript.visibility = View.GONE
-            if (wantListening && Prefs.isContinuous(this)) {
-                startListening()
+        if (!replyStreamFinished || pendingUtterances > 0) return
+
+        isSpeakingReply = false
+        val relayText = pendingBridgeReply
+        val fromPkg = pendingBridgeFromPkg
+        pendingBridgeReply = null
+        pendingBridgeFromPkg = null
+
+        if (Prefs.isBridgeMode(this) && !relayText.isNullOrEmpty() && !fromPkg.isNullOrEmpty()) {
+            val maxTurns = Prefs.getBridgeMaxTurns(this)
+            if (bridgeTurnCount < maxTurns) {
+                bridgeTurnCount++
+                val service = ChatAutoSendAccessibilityService.instance
+                if (service != null) {
+                    val ok = service.relayToOtherApp(relayText, fromPkg)
+                    if (ok) return
+                }
+            } else {
+                Toast.makeText(this, "Bridge finished ($maxTurns turns)", Toast.LENGTH_SHORT).show()
+                bridgeTurnCount = 0
             }
+        }
+
+        tvTranscript.visibility = View.GONE
+        if (wantListening && Prefs.isContinuous(this)) {
+            startListening()
         }
     }
 
     private fun speakChunk(text: String, isFirst: Boolean) {
-        if (!ttsReady || !Prefs.isReadReplies(this)) return
+        val shouldSpeak = if (Prefs.isBridgeMode(this)) Prefs.isBridgeSpeak(this) else Prefs.isReadReplies(this)
+        if (!ttsReady || !shouldSpeak) return
         if (isFirst) {
             val langTag = Prefs.getLanguage(this)
             tts?.language = Locale.forLanguageTag(langTag)
@@ -150,6 +187,8 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
         isSpeakingReply = false
         pendingUtterances = 0
         replyStreamFinished = true
+        pendingBridgeReply = null
+        pendingBridgeFromPkg = null
         tts?.stop()
         tvTranscript.visibility = View.GONE
     }
@@ -169,7 +208,7 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
     private fun buildNotification(): Notification {
         return NotificationCompat.Builder(this, CHANNEL_ID)
             .setContentTitle("VoiceToChat Active")
-            .setContentText("Tap the floating mic bubble in ChatGPT or any chat app to speak.")
+            .setContentText("Tap the floating mic bubble in Gemini or ChatGPT.")
             .setSmallIcon(R.drawable.ic_mic_launcher)
             .setOngoing(true)
             .build()
@@ -241,16 +280,19 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
     }
 
     private fun toggleListening() {
-        if (isSpeakingReply) {
+        if (isSpeakingReply || pendingBridgeReply != null) {
             stopSpeaking()
+            bridgeTurnCount = 0
             ChatAutoSendAccessibilityService.instance?.stopReplyMonitoring()
             wantListening = true
             startListening()
             return
         }
         if (wantListening || isListening) {
+            bridgeTurnCount = 0
             stopListening()
         } else {
+            bridgeTurnCount = 0
             wantListening = true
             startListening()
         }
@@ -311,6 +353,7 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
                         tvTranscript.text = spokenText
                         val service = ChatAutoSendAccessibilityService.instance
                         if (service != null) {
+                            bridgeTurnCount = 0
                             val ok = service.insertTextAndSend(
                                 spokenText,
                                 Prefs.isAutoSend(this@FloatingMicService)
@@ -331,9 +374,10 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
                         }
                     }
 
-                    if (wantListening && Prefs.isContinuous(this@FloatingMicService) && !Prefs.isReadReplies(this@FloatingMicService)) {
+                    val waitReply = Prefs.isReadReplies(this@FloatingMicService) || Prefs.isBridgeMode(this@FloatingMicService)
+                    if (wantListening && Prefs.isContinuous(this@FloatingMicService) && !waitReply) {
                         restartListeningSoon()
-                    } else if (!Prefs.isReadReplies(this@FloatingMicService)) {
+                    } else if (!waitReply) {
                         stopListening()
                     } else {
                         replyStreamFinished = false
@@ -379,6 +423,7 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
     private fun stopListening() {
         wantListening = false
         isListening = false
+        bridgeTurnCount = 0
         ChatAutoSendAccessibilityService.instance?.stopReplyMonitoring()
         mainHandler.post {
             speechRecognizer?.stopListening()
@@ -394,6 +439,7 @@ class FloatingMicService : Service(), TextToSpeech.OnInitListener {
         isRunning = false
         ChatAutoSendAccessibilityService.replyChunkListener = null
         ChatAutoSendAccessibilityService.replyCompleteListener = null
+        ChatAutoSendAccessibilityService.statusListener = null
         stopListening()
         stopSpeaking()
         tts?.shutdown()
