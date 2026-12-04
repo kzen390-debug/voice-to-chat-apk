@@ -82,6 +82,12 @@ class MainActivity : AppCompatActivity() {
             Prefs.setAutoSend(this, isChecked)
         }
 
+        val switchReadReplies = findViewById<SwitchMaterial>(R.id.switchReadReplies)
+        switchReadReplies.isChecked = Prefs.isReadReplies(this)
+        switchReadReplies.setOnCheckedChangeListener { _, isChecked ->
+            Prefs.setReadReplies(this, isChecked)
+        }
+
         val switchContinuous = findViewById<SwitchMaterial>(R.id.switchContinuous)
         switchContinuous.isChecked = Prefs.isContinuous(this)
         switchContinuous.setOnCheckedChangeListener { _, isChecked ->

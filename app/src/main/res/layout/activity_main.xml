@@ -22,7 +22,7 @@
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:layout_marginTop="4dp"
-            android:text="Float a mic over Messenger, WhatsApp, or ChatGPT to transcribe speech and auto-send."
+            android:text="Float a mic over ChatGPT, Messenger, or WhatsApp to speak, auto-send, and hear replies aloud."
             android:textColor="#475569"
             android:textSize="14sp" />
 
@@ -84,7 +84,7 @@
             <TextView
                 android:layout_width="wrap_content"
                 android:layout_height="wrap_content"
-                android:text="2. Transcription &amp; Auto-Send"
+                android:text="2. Transcription &amp; Live Reply Monitor"
                 android:textColor="#0F172A"
                 android:textSize="16sp"
                 android:textStyle="bold" />
@@ -112,12 +112,20 @@
                 android:text="Automatically press Send after transcribing" />
 
             <com.google.android.material.switchmaterial.SwitchMaterial
+                android:id="@+id/switchReadReplies"
+                android:layout_width="match_parent"
+                android:layout_height="wrap_content"
+                android:layout_marginTop="6dp"
+                android:checked="true"
+                android:text="Live monitor &amp; read ChatGPT / chat replies aloud" />
+
+            <com.google.android.material.switchmaterial.SwitchMaterial
                 android:id="@+id/switchContinuous"
                 android:layout_width="match_parent"
                 android:layout_height="wrap_content"
                 android:layout_marginTop="6dp"
                 android:checked="true"
-                android:text="Keep listening after sending (hands-free)" />
+                android:text="Keep listening after reply (hands-free loop)" />
         </LinearLayout>
 
         <Button

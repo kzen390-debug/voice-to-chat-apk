@@ -7,6 +7,7 @@ object Prefs {
     private const val KEY_LANG = "speech_lang"
     private const val KEY_AUTO_SEND = "auto_send"
     private const val KEY_CONTINUOUS = "continuous"
+    private const val KEY_READ_REPLIES = "read_replies"
 
     fun getLanguage(context: Context): String =
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
@@ -33,5 +34,14 @@ object Prefs {
     fun setContinuous(context: Context, enabled: Boolean) {
         context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
             .edit().putBoolean(KEY_CONTINUOUS, enabled).apply()
+    }
+
+    fun isReadReplies(context: Context): Boolean =
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .getBoolean(KEY_READ_REPLIES, true)
+
+    fun setReadReplies(context: Context, enabled: Boolean) {
+        context.getSharedPreferences(PREF_NAME, Context.MODE_PRIVATE)
+            .edit().putBoolean(KEY_READ_REPLIES, enabled).apply()
     }
 }
