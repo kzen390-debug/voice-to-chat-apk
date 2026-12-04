@@ -1,0 +1,5 @@
+<resources>
+    <string name="app_name">VoiceToChat</string>
+    <string name="accessibility_service_label">VoiceToChat Auto-Send</string>
+    <string name="accessibility_service_description">Inserts transcribed speech into the active chat box and automatically taps Send when enabled.</string>
+</resources>
