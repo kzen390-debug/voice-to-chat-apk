@@ -1,10 +1,12 @@
 package com.voicetochat.app
 
 import android.accessibilityservice.AccessibilityService
+import android.accessibilityservice.GestureDescription
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.content.Intent
+import android.graphics.Path
+import android.graphics.Rect
 import android.os.Build
 import android.os.Bundle
 import android.os.Handler
@@ -260,7 +262,11 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
         inputNode.performAction(AccessibilityNodeInfo.ACTION_FOCUS)
 
         val existing = inputNode.text?.toString()?.trim().orEmpty()
-        val combined = if (existing.isEmpty()) text else "$existing $text"
+        val hint = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            inputNode.hintText?.toString()?.trim().orEmpty()
+        } else ""
+        val cleanExisting = if (existing == hint) "" else existing
+        val combined = if (cleanExisting.isEmpty()) text else "$cleanExisting $text"
 
         val args = Bundle().apply {
             putCharSequence(AccessibilityNodeInfo.ACTION_ARGUMENT_SET_TEXT_CHARSEQUENCE, combined)
@@ -273,22 +279,63 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
             inputNode.performAction(AccessibilityNodeInfo.ACTION_PASTE)
         }
 
+        val inputRect = Rect()
+        inputNode.getBoundsInScreen(inputRect)
+
         if (autoSend) {
-            mainHandler.postDelayed({
-                val freshRoot = rootInActiveWindow ?: return@postDelayed
-                val sendBtn = findSendButton(freshRoot)
+            attemptSendWithRetries(inputRect, 0)
+        }
+
+        return true
+    }
+
+    private fun attemptSendWithRetries(inputRect: Rect, attempt: Int) {
+        val delayMs = when (attempt) {
+            0 -> 160L
+            1 -> 240L
+            else -> 300L
+        }
+        mainHandler.postDelayed({
+            val freshRoot = rootInActiveWindow
+            if (freshRoot != null) {
+                val sendBtn = findSendButtonByLabelOrId(freshRoot)
+                    ?: findRightmostComposerButton(freshRoot, inputRect)
+
                 if (sendBtn != null) {
-                    sendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
-                } else if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                    inputNode.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
+                    val clicked = sendBtn.performAction(AccessibilityNodeInfo.ACTION_CLICK)
+                    if (!clicked) {
+                        val r = Rect()
+                        sendBtn.getBoundsInScreen(r)
+                        tapCoordinates(r.centerX().toFloat(), r.centerY().toFloat())
+                    }
+                    if (Prefs.isReadReplies(this) || Prefs.isBridgeMode(this)) {
+                        isMonitoringReply = true
+                    }
+                    return@postDelayed
+                }
+
+                if (attempt < 2) {
+                    attemptSendWithRetries(inputRect, attempt + 1)
+                    return@postDelayed
+                }
+
+                val freshInput = findEditableNode(freshRoot)
+                if (freshInput != null && Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                    freshInput.performAction(AccessibilityNodeInfo.AccessibilityAction.ACTION_IME_ENTER.id)
                 }
                 if (Prefs.isReadReplies(this) || Prefs.isBridgeMode(this)) {
                     isMonitoringReply = true
                 }
-            }, 60L)
-        }
+            }
+        }, delayMs)
+    }
 
-        return true
+    private fun tapCoordinates(x: Float, y: Float) {
+        if (x <= 0f || y <= 0f) return
+        val path = Path().apply { moveTo(x, y) }
+        val stroke = GestureDescription.StrokeDescription(path, 0L, 40L)
+        val gesture = GestureDescription.Builder().addStroke(stroke).build()
+        dispatchGesture(gesture, null, null)
     }
 
     private fun collectReadableTexts(node: AccessibilityNodeInfo?, out: MutableList<String>) {
@@ -329,28 +376,63 @@ class ChatAutoSendAccessibilityService : AccessibilityService() {
         return null
     }
 
-    private fun findSendButton(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+    private fun findSendButtonByLabelOrId(node: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
         if (node == null) return null
-        if (node.isClickable && node.isEnabled && node.isVisibleToUser) {
+        if (node.isClickable && node.isEnabled && node.isVisibleToUser && !node.isEditable) {
             val desc = node.contentDescription?.toString()?.lowercase().orEmpty()
             val text = node.text?.toString()?.lowercase().orEmpty()
             val viewId = node.viewIdResourceName?.lowercase().orEmpty()
 
-            val matchesLabel = desc == "send" || desc.contains("send message") ||
-                desc.contains("send prompt") || text == "send" ||
-                desc == "submit" || text == "submit"
-            val matchesId = viewId.endsWith("send") || viewId.contains("send_btn") ||
-                viewId.contains("send_button") || viewId.contains("btn_send") ||
-                viewId.contains("ib_send")
+            val matchesLabel = desc == "send" ||
+                desc.contains("send message") ||
+                desc.contains("send prompt") ||
+                desc == "submit" ||
+                desc.contains("submit") ||
+                text == "send" ||
+                text == "submit"
+            val matchesId = viewId.endsWith("send") ||
+                viewId.contains("send_btn") ||
+                viewId.contains("send_button") ||
+                viewId.contains("btn_send") ||
+                viewId.contains("ib_send") ||
+                viewId.contains("submit")
 
             if (matchesLabel || matchesId) {
                 return node
             }
         }
         for (i in 0 until node.childCount) {
-            val found = findSendButton(node.getChild(i))
+            val found = findSendButtonByLabelOrId(node.getChild(i))
             if (found != null) return found
         }
         return null
+    }
+
+    private fun findRightmostComposerButton(root: AccessibilityNodeInfo, inputRect: Rect): AccessibilityNodeInfo? {
+        if (inputRect.isEmpty) return null
+        val candidates = mutableListOf<Pair<AccessibilityNodeInfo, Rect>>()
+        collectComposerButtons(root, inputRect, candidates)
+        return candidates.maxByOrNull { it.second.right }?.first
+    }
+
+    private fun collectComposerButtons(
+        node: AccessibilityNodeInfo?,
+        inputRect: Rect,
+        out: MutableList<Pair<AccessibilityNodeInfo, Rect>>
+    ) {
+        if (node == null || !node.isVisibleToUser) return
+        if (node.isClickable && node.isEnabled && !node.isEditable) {
+            val r = Rect()
+            node.getBoundsInScreen(r)
+            val verticallyAligned = r.centerY() >= (inputRect.top - 80) && r.centerY() <= (inputRect.bottom + 80)
+            val isRightSide = r.centerX() > inputRect.centerX()
+            val isCompactButton = r.width() in 24..280 && r.height() in 24..280
+            if (verticallyAligned && isRightSide && isCompactButton) {
+                out.add(node to r)
+            }
+        }
+        for (i in 0 until node.childCount) {
+            collectComposerButtons(node.getChild(i), inputRect, out)
+        }
     }
 }
